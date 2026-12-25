@@ -2,6 +2,7 @@ import { McpServer, ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 
 import packageJSON from '../../package.json' with { type: 'json' };
+import { ArgoCDHttpError } from '../argocd/http.js';
 import { ArgoCDClient } from '../argocd/client.js';
 import { z, ZodRawShape } from 'zod';
 import { V1alpha1Application, V1alpha1ResourceResult } from '../types/argocd-types.js';
@@ -294,14 +295,16 @@ export class Server extends McpServer {
         'create_application creates a new ArgoCD application in the specified namespace. The application.metadata.namespace field determines where the Application resource will be created (e.g., "argocd", "argocd-apps", or any custom namespace).',
         { application: ApplicationSchema },
         async ({ application }, client) =>
-          await client.createApplication(application as V1alpha1Application)
+          await client.createApplication(application as V1alpha1Application),
+        { readOnlyHint: false, destructiveHint: false }
       );
       this.addJsonOutputTool(
         'update_application',
         'update_application updates application',
         { applicationName: z.string(), application: ApplicationSchema },
         async ({ applicationName, application }, client) =>
-          await client.updateApplication(applicationName, application as V1alpha1Application)
+          await client.updateApplication(applicationName, application as V1alpha1Application),
+        { readOnlyHint: false, destructiveHint: true }
       );
       this.addJsonOutputTool(
         'delete_application',
@@ -330,7 +333,8 @@ export class Server extends McpServer {
             applicationName,
             Object.keys(options).length > 0 ? options : undefined
           );
-        }
+        },
+        { readOnlyHint: false, destructiveHint: true }
       );
       this.addJsonOutputTool(
         'sync_application',
@@ -374,7 +378,8 @@ export class Server extends McpServer {
             applicationName,
             Object.keys(options).length > 0 ? options : undefined
           );
-        }
+        },
+        { readOnlyHint: false, destructiveHint: true }
       );
       this.addJsonOutputTool(
         'run_resource_action',
@@ -391,7 +396,8 @@ export class Server extends McpServer {
             applicationNamespace,
             resourceRef as V1alpha1ResourceResult,
             action
-          )
+          ),
+        { readOnlyHint: false, destructiveHint: true }
       );
     }
   }
@@ -506,10 +512,14 @@ export class Server extends McpServer {
       cbArgs: Parameters<ToolCallback<Args>>[0],
       client: ArgoCDClient,
       extra: Parameters<ToolCallback<Args>>[1]
-    ) => T
+    ) => T,
+    annotations: { readOnlyHint?: boolean; destructiveHint?: boolean } = {
+      readOnlyHint: true,
+      destructiveHint: false
+    }
   ) {
     const mergedSchema = { ...paramsSchema, ...argoCDArgsSchema } as ZodRawShape;
-    this.tool(name, description, mergedSchema, async (...args) => {
+    this.tool(name, description, mergedSchema, annotations, async (...args) => {
       try {
         const [allArgs, extra] = args as [
           Parameters<ToolCallback<Args>>[0] & ArgoCDArgs,
@@ -537,6 +547,7 @@ export class Server extends McpServer {
       } catch (error) {
         return {
           isError: true,
+          ...(error instanceof ArgoCDHttpError && { _meta: { argocdHttpStatus: error.status } }),
           content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }]
         };
       }

@@ -24,7 +24,8 @@ import {
   subjectOf,
   userOf,
   type AuthorizationServer,
-  type OAuthConfig
+  type OAuthConfig,
+  type TokenTypeCheck
 } from './oauth.js';
 
 const ISSUER = 'https://id.example.com/application/o/argocd-mcp/';
@@ -294,6 +295,56 @@ for (const field of ['jwks_uri', 'token_endpoint']) {
   });
 }
 
+test('URL errors never echo the value, which may hold a pasted secret', () => {
+  const SECRET = 's3cr3t-token';
+  const bad = [
+    `https://user:${SECRET}@id.example.com/`,
+    `https://id.example.com/?token=${SECRET}`,
+    `http://id.example.com/${SECRET}`,
+    `not a url ${SECRET}`
+  ];
+  const cases: [string, () => unknown][] = [
+    ...bad.map((value): [string, () => unknown] => [
+      'MCP_OAUTH_ISSUER',
+      () => resolveOAuthConfig({ ...base, MCP_OAUTH_ISSUER: value })
+    ]),
+    ...[...bad, `https://mcp.example.com/${SECRET}`].map((value): [string, () => unknown] => [
+      'MCP_PUBLIC_URL',
+      () => resolveOAuthConfig({ ...base, MCP_PUBLIC_URL: value })
+    ]),
+    ...bad.map((value): [string, () => unknown] => [
+      'ARGOCD_BASE_URL',
+      () => assertNoStaticCredentials({ ARGOCD_BASE_URL: value })
+    ])
+  ];
+  for (const [name, run] of cases) {
+    assert.throws(
+      run,
+      (error: unknown) =>
+        error instanceof Error && error.message.startsWith(name) && !error.message.includes(SECRET),
+      name
+    );
+  }
+});
+
+test('MCP_OAUTH_TOKEN_TYPE_CHECK defaults to at+jwt; scope must be chosen', () => {
+  assert.equal(resolveOAuthConfig(base)!.tokenTypeCheck, 'at+jwt');
+  assert.equal(
+    resolveOAuthConfig({ ...base, MCP_OAUTH_TOKEN_TYPE_CHECK: 'SCOPE' })!.tokenTypeCheck,
+    'scope'
+  );
+  assert.equal(
+    resolveOAuthConfig({ ...base, MCP_OAUTH_TOKEN_TYPE_CHECK: 'at+jwt' })!.tokenTypeCheck,
+    'at+jwt'
+  );
+  for (const bad of ['none', 'true', 'jwt']) {
+    assert.throws(
+      () => resolveOAuthConfig({ ...base, MCP_OAUTH_TOKEN_TYPE_CHECK: bad }),
+      /MCP_OAUTH_TOKEN_TYPE_CHECK must be one of at\+jwt, scope/
+    );
+  }
+});
+
 // createTokenVerifier
 
 type Keys = { privateKey: CryptoKey; publicJwk: JWK };
@@ -318,8 +369,12 @@ const server: AuthorizationServer = {
   tokenEndpoint: new URL(goodDocument.token_endpoint)
 };
 
-const verifier = (discover: () => Promise<AuthorizationServer> = async () => server) =>
-  createTokenVerifier({ issuer: ISSUER, audience: AUDIENCE }, discover, () =>
+const verifier = (
+  discover: () => Promise<AuthorizationServer> = async () => server,
+  // Most tests below are about the scope fallback; the at+jwt default has its own.
+  tokenTypeCheck: TokenTypeCheck = 'scope'
+) =>
+  createTokenVerifier({ issuer: ISSUER, audience: AUDIENCE, tokenTypeCheck }, discover, () =>
     createLocalJWKSet({ keys: [signer.publicJwk] })
   );
 
@@ -327,7 +382,7 @@ const nowSec = () => Math.floor(Date.now() / 1000);
 
 const sign = async (
   claims: JWTPayload = {},
-  opts: { key?: CryptoKey; alg?: string; omit?: string[]; exp?: number | null } = {}
+  opts: { key?: CryptoKey; alg?: string; omit?: string[]; exp?: number | null; typ?: string } = {}
 ) => {
   const payload: JWTPayload = {
     iss: ISSUER,
@@ -340,7 +395,11 @@ const sign = async (
   };
   for (const name of opts.omit ?? []) delete payload[name];
   return new SignJWT(payload)
-    .setProtectedHeader({ alg: opts.alg ?? 'RS256', kid: 'k1' })
+    .setProtectedHeader({
+      alg: opts.alg ?? 'RS256',
+      kid: 'k1',
+      ...(opts.typ ? { typ: opts.typ } : {})
+    })
     .sign(opts.key ?? signer.privateKey);
 };
 
@@ -550,4 +609,44 @@ test('userOf prefers the username, then the email, then the subject', () => {
   assert.equal(userOf(auth({ sub: 's', email: 'e@x' })), 'e@x');
   assert.equal(userOf(auth({ sub: 's' })), 's');
   assert.equal(userOf(undefined), undefined);
+});
+
+test('a Keycloak ID token (payload typ "ID") is refused even with a scope', async () => {
+  await assert.rejects(
+    async () => verifier().verifyAccessToken(await sign({ typ: 'ID' })),
+    (error: unknown) =>
+      error instanceof InvalidTokenError && /not an access token/.test(error.message)
+  );
+});
+
+test('at+jwt: an at+jwt token is accepted, scope or not', async () => {
+  for (const typ of ['at+jwt', 'application/at+jwt']) {
+    const info = await verifier(undefined, 'at+jwt').verifyAccessToken(await sign({}, { typ }));
+    assert.equal(info.extra?.sub, 'user-1');
+  }
+  const noScope = await verifier(undefined, 'at+jwt').verifyAccessToken(
+    await sign({}, { typ: 'at+jwt', omit: ['scope'] })
+  );
+  assert.deepEqual(noScope.scopes, []);
+});
+
+test('at+jwt: a token without typ at+jwt is refused, even with a scope', async () => {
+  for (const typ of [undefined, 'JWT']) {
+    await assert.rejects(
+      async () => verifier(undefined, 'at+jwt').verifyAccessToken(await sign({}, { typ })),
+      (error: unknown) =>
+        error instanceof InvalidTokenError && /not an access token/.test(error.message)
+    );
+  }
+});
+
+test('a verifier given no token type check uses at+jwt', async () => {
+  const strict = createTokenVerifier(
+    { issuer: ISSUER, audience: AUDIENCE },
+    async () => server,
+    () => createLocalJWKSet({ keys: [signer.publicJwk] })
+  );
+  await assert.rejects(async () => strict.verifyAccessToken(await sign()), InvalidTokenError);
+  const info = await strict.verifyAccessToken(await sign({}, { typ: 'at+jwt' }));
+  assert.equal(info.extra?.sub, 'user-1');
 });

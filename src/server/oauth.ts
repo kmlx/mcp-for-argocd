@@ -26,8 +26,18 @@ export const OAUTH_ENV = {
   scopes: 'MCP_OAUTH_SCOPES',
   exchangeAudience: 'ARGOCD_TOKEN_EXCHANGE_AUDIENCE',
   exchangeScope: 'ARGOCD_TOKEN_EXCHANGE_SCOPE',
-  exchangeClientId: 'ARGOCD_TOKEN_EXCHANGE_CLIENT_ID'
+  exchangeClientId: 'ARGOCD_TOKEN_EXCHANGE_CLIENT_ID',
+  tokenTypeCheck: 'MCP_OAUTH_TOKEN_TYPE_CHECK'
 } as const;
+
+// How an access token is told apart from an ID token, which carries the same
+// issuer, audience, subject and expiry:
+// - at+jwt: the RFC 9068 header the issuer sets on access tokens only.
+// - scope: a scope claim, which access tokens carry and ID tokens normally do
+//   not. A fallback for issuers that set no at+jwt header (authentik 2026.8, for
+//   one); it holds only as long as the issuer keeps scope off its ID tokens.
+export type TokenTypeCheck = 'at+jwt' | 'scope';
+const TOKEN_TYPE_CHECKS: readonly TokenTypeCheck[] = ['at+jwt', 'scope'];
 
 // What the MCP client asks for when it signs the user in. offline_access gets it a
 // refresh token, so the browser does not open again every time the access token
@@ -53,6 +63,7 @@ export type OAuthConfig = {
   audience: string;
   publicUrl: URL;
   scopes: string[];
+  tokenTypeCheck: TokenTypeCheck;
   exchange: {
     audience: string;
     scope: string;
@@ -80,21 +91,27 @@ const secureUrl = (name: string, value: string): URL => {
   try {
     url = new URL(value);
   } catch {
-    throw new Error(`${name} is not a valid URL: ${value}`);
+    throw new Error(`${name} is not a valid URL.`);
   }
   if (url.username || url.password || url.search || url.hash) {
-    throw new Error(`${name} must not carry credentials, a query or a fragment: ${value}`);
+    throw new Error(`${name} must not carry credentials, a query or a fragment.`);
   }
   const loopbackHttp = url.protocol === 'http:' && isLoopbackAddress(url.hostname);
   if (url.protocol !== 'https:' && !loopbackHttp) {
-    throw new Error(
-      `${name} must be an https URL (plain http is accepted on loopback only): ${value}`
-    );
+    throw new Error(`${name} must be an https URL (plain http is accepted on loopback only).`);
   }
   return url;
 };
 
 const words = (value: string): string[] => value.split(/\s+/).filter(Boolean);
+
+// at+jwt unless the operator picks the scope fallback.
+const tokenTypeCheckOf = (env: Env): TokenTypeCheck => {
+  const value = valueOf(env, OAUTH_ENV.tokenTypeCheck)?.toLowerCase();
+  if (value === undefined) return 'at+jwt';
+  if ((TOKEN_TYPE_CHECKS as readonly string[]).includes(value)) return value as TokenTypeCheck;
+  throw new Error(`${OAUTH_ENV.tokenTypeCheck} must be one of ${TOKEN_TYPE_CHECKS.join(', ')}.`);
+};
 
 // Read the OAuth configuration from the environment. Returns undefined when none
 // of it is set, and throws on a partial or unusable configuration rather than
@@ -125,7 +142,7 @@ export const resolveOAuthConfig = (env: Env = process.env): OAuthConfig | undefi
   if (publicUrl.pathname !== MCP_PATH) {
     throw new Error(
       `${OAUTH_ENV.publicUrl} must be the URL clients use for this server's ${MCP_PATH} endpoint, ` +
-        `e.g. https://argocd-mcp.example.com${MCP_PATH}; got ${publicUrl.href}. Serving it under ` +
+        `e.g. https://argocd-mcp.example.com${MCP_PATH}. Serving it under ` +
         'a path prefix behind a proxy is not supported.'
     );
   }
@@ -137,6 +154,7 @@ export const resolveOAuthConfig = (env: Env = process.env): OAuthConfig | undefi
     audience,
     publicUrl,
     scopes,
+    tokenTypeCheck: tokenTypeCheckOf(env),
     exchange: {
       audience: valueOf(env, OAUTH_ENV.exchangeAudience)!,
       scope: words(valueOf(env, OAUTH_ENV.exchangeScope) ?? DEFAULT_EXCHANGE_SCOPE).join(' '),
@@ -235,6 +253,7 @@ export const createDiscovery = (
 const describeVerificationFailure = (error: unknown): string => {
   if (error instanceof joseErrors.JWTExpired) return 'The access token has expired';
   if (error instanceof joseErrors.JWTClaimValidationFailed) {
+    if (error.claim === 'typ') return 'The token is not an access token';
     return error.reason === 'missing'
       ? 'The access token lacks a required claim'
       : 'The access token was not issued for this server';
@@ -272,10 +291,11 @@ export type TokenClaims = {
 // the SDK's requireBearerAuth answers with 401 and a WWW-Authenticate challenge;
 // clients refresh on 401 and on nothing else.
 export const createTokenVerifier = (
-  config: Pick<OAuthConfig, 'issuer' | 'audience'>,
+  config: Pick<OAuthConfig, 'issuer' | 'audience'> & Partial<Pick<OAuthConfig, 'tokenTypeCheck'>>,
   discover: () => Promise<AuthorizationServer>,
   keySet?: (jwksUri: URL) => JWTVerifyGetKey
 ): OAuthTokenVerifier => {
+  const tokenTypeCheck = config.tokenTypeCheck ?? 'at+jwt';
   let keys: JWTVerifyGetKey | undefined;
   const makeKeySet =
     keySet ??
@@ -297,7 +317,9 @@ export const createTokenVerifier = (
           issuer: config.issuer,
           audience: config.audience,
           algorithms: ALLOWED_ALGORITHMS,
-          requiredClaims: ['exp', 'sub']
+          requiredClaims: ['exp', 'sub'],
+          // jose accepts application/at+jwt for this too.
+          ...(tokenTypeCheck === 'at+jwt' ? { typ: 'at+jwt' } : {})
         }));
       } catch (error) {
         if (!isTokenError(error)) {
@@ -308,12 +330,15 @@ export const createTokenVerifier = (
 
       // An ID token from the same provider has the same issuer, audience, subject
       // and expiry, and travels more widely (id_token_hint on logout redirects).
-      // Access tokens carry the granted scope and ID tokens do not, in authentik
-      // 2026.8 as in most providers, so require it.
-      if (typeof payload.scope !== 'string') {
+      // at+jwt: the header, checked above, settles it. scope: require the claim
+      // access tokens carry, and refuse Keycloak's payload marker for ID tokens.
+      if (
+        tokenTypeCheck === 'scope' &&
+        (typeof payload.scope !== 'string' || payload.typ === 'ID')
+      ) {
         throw new InvalidTokenError('The token is not an access token');
       }
-      const scope = payload.scope;
+      const scope = typeof payload.scope === 'string' ? payload.scope : '';
       const azp = typeof payload.azp === 'string' ? payload.azp : undefined;
       const claims: TokenClaims = {
         sub: payload.sub!,

@@ -319,10 +319,11 @@ argocd-mcp ──Bearer (exchanged token)──► ArgoCD
 | `MCP_OAUTH_AUDIENCE` | yes | `argocd-mcp` | The `aud` those tokens must carry. |
 | `MCP_PUBLIC_URL` | yes | `https://argocd-mcp.example.com/mcp` | The URL clients connect to. It is the resource the metadata names, so it must match exactly. A path prefix behind a proxy is not supported. |
 | `ARGOCD_TOKEN_EXCHANGE_AUDIENCE` | yes | `argocd` | Which client the exchanged token is for: ArgoCD's `clientID`. |
-| `ARGOCD_BASE_URL` | yes | `https://argocd.example.com` | The one ArgoCD instance user tokens are sent to. |
+| `ARGOCD_BASE_URL` | yes | `https://argocd.example.com` | The one ArgoCD instance user tokens are sent to. A path prefix (`https://example.com/argocd`) is kept on every request. |
 | `MCP_OAUTH_SCOPES` | no | `openid profile email offline_access` | The scopes clients are told to ask for. `offline_access` gives them a refresh token. |
 | `ARGOCD_TOKEN_EXCHANGE_SCOPE` | no | `openid profile email` | The scopes asked for in the exchange. It must include whatever puts the `groups` claim ArgoCD's RBAC reads into the token. |
-| `ARGOCD_TOKEN_EXCHANGE_CLIENT_ID` | no | defaults to `MCP_OAUTH_AUDIENCE` | The client ID the exchange is requested under. |
+| `ARGOCD_TOKEN_EXCHANGE_CLIENT_ID` | no | defaults to `MCP_OAUTH_AUDIENCE` | The client ID the exchange is requested under. It must be a public client: no client secret is sent, so a confidential client (Keycloak's standard token exchange, for one) refuses the exchange. |
+| `MCP_OAUTH_TOKEN_TYPE_CHECK` | no | `at+jwt` | How access tokens are told apart from ID tokens. `at+jwt` (the default) requires the RFC 9068 header `typ: at+jwt`. `scope` requires a `scope` claim instead, and refuses Keycloak's ID tokens (payload `typ: "ID"`): use it only for a provider that sets no `at+jwt` header, such as authentik (2026.8), and only if that provider keeps `scope` out of its ID tokens. |
 
 ```bash
 export MCP_OAUTH_ISSUER=https://id.example.com/application/o/argocd-mcp/
@@ -330,6 +331,8 @@ export MCP_OAUTH_AUDIENCE=argocd-mcp
 export MCP_PUBLIC_URL=https://argocd-mcp.example.com/mcp
 export ARGOCD_TOKEN_EXCHANGE_AUDIENCE=argocd
 export ARGOCD_BASE_URL=https://argocd.example.com
+# authentik sets no at+jwt header on access tokens; see MCP_OAUTH_TOKEN_TYPE_CHECK.
+export MCP_OAUTH_TOKEN_TYPE_CHECK=scope
 node dist/index.js http --bind-address 0.0.0.0 --allowed-host-header argocd-mcp.example.com
 ```
 
@@ -342,7 +345,7 @@ claude mcp add --transport http --client-id argocd-mcp argocd https://argocd-mcp
 What the server does:
 
 - Serves [RFC 9728](https://datatracker.ietf.org/doc/html/rfc9728) metadata at `/.well-known/oauth-protected-resource/mcp`, naming the issuer. A request without a valid token gets `401` with a `WWW-Authenticate` header pointing there, which is how the client knows where to sign in.
-- Validates each token against the issuer's key set: signature (asymmetric algorithms only), issuer, audience, expiry, `sub`, and a `scope` claim, so ID tokens are refused. An expired token gets `401`, which is what makes clients refresh. A key set it cannot load gets `500`, not `401`, so an identity-provider outage does not send every client back to sign in.
+- Validates each token against the issuer's key set: signature (asymmetric algorithms only), issuer, audience, expiry, `sub`, and the `at+jwt` header (or, with `MCP_OAUTH_TOKEN_TYPE_CHECK=scope`, a `scope` claim), so ID tokens are refused. An expired token gets `401`, which is what makes clients refresh. A key set it cannot load gets `500`, not `401`, so an identity-provider outage does not send every client back to sign in.
 - Exchanges the token on the first tool call and keeps the result until 30 seconds before it expires. If ArgoCD answers `401` anyway, it exchanges once more and retries.
 - Ties each session to the user who opened it. Another user's session ID is treated as unknown. Each user holds at most 20 sessions.
 
@@ -359,6 +362,7 @@ The identity provider has to support the exchange, and register the MCP clients'
 - A public OAuth2 provider for the MCP server, with the grant type `urn:ietf:params:oauth:grant-type:token-exchange` and the redirect URIs of the clients (for Claude Code, `http://localhost:<port>/callback`).
 - ArgoCD's provider listing it in `jwt_federation_providers`.
 - The exchange asking for `profile`, which carries `groups`. authentik does not carry the scope over from the token being exchanged.
+- `MCP_OAUTH_TOKEN_TYPE_CHECK=scope`, since authentik sets no `at+jwt` header on access tokens. Its ID tokens carry no `scope` unless a custom scope mapping emits one with "Include claims in id_token" on, so leave that combination out.
 
 ### Read Only Mode
 
@@ -402,6 +406,18 @@ In stateless mode:
 - `GET /mcp` and `DELETE /mcp` return `405 Method Not Allowed` (session-level SSE and termination are not supported)
 
 This mode is recommended for Kubernetes deployments with Horizontal Pod Autoscaling (HPA) where network-level sticky sessions are not available.
+
+### JSON Response Mode
+
+By default, the HTTP transport answers each tool call with a Server-Sent Events (SSE) stream: the response arrives as an event on a stream that the server closes once it is sent. To reply with a single JSON body (`Content-Type: application/json`) instead, start the server with the `--json-response` flag:
+
+```bash
+node dist/index.js http --stateless --json-response
+```
+
+This matters for tools with large responses such as `list_applications`, which can return several megabytes on a big ArgoCD instance. The Python `mcp` SDK v2 client rejects any single SSE event larger than 1 MiB by default (`max_sse_event_size`) and fails the call with `SSE stream failed: Server-sent event exceeded the 1048576 byte limit`. JSON responses are not subject to that limit.
+
+`--json-response` requires `--stateless`, and the server refuses to start without it. In session mode the SDK keeps every finished response in memory until the session ends, and closing a session while a tool call is running leaves that call's request unanswered.
 
 ## For Development
 

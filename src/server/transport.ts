@@ -192,13 +192,20 @@ type HttpSession = {
 export const connectHttpTransport = (
   options: TransportOptions & {
     stateless?: boolean;
+    jsonResponse?: boolean;
     oauth?: OAuthConfig;
     oauthDependencies?: OAuthDependencies;
   }
 ) => {
+  const { port, stateless = false, jsonResponse = false } = options;
+  // In JSON mode the SDK keeps every finished response on a long-lived transport, and
+  // closing a session mid-call leaves the pending POST unanswered. Stateless mode
+  // builds a fresh transport per request, so neither can happen there.
+  if (jsonResponse && !stateless) {
+    throw new Error('--json-response requires --stateless.');
+  }
   const oauth = options.oauth ? setUpOAuth(options.oauth, options.oauthDependencies) : undefined;
   const security = resolveListenerSecurity({ ...options, oauth: oauth?.listener });
-  const { port, stateless = false } = options;
   const app = express();
   registerHealthz(app);
   // Public, and read before signing in, so above the credential check.
@@ -259,7 +266,7 @@ export const connectHttpTransport = (
 
       transport = new StreamableHTTPServerTransport(
         stateless
-          ? { sessionIdGenerator: undefined }
+          ? { sessionIdGenerator: undefined, enableJsonResponse: jsonResponse }
           : {
               sessionIdGenerator: () => randomUUID(),
               onsessioninitialized: (newSessionId) => {
@@ -288,10 +295,13 @@ export const connectHttpTransport = (
       });
       await server.connect(transport);
     } else {
+      // MCP session management: 404 for a session ID that is unknown or expired
+      // (closed, evicted, or another user's), which tells the client to
+      // initialize again; 400 when the ID is missing altogether.
       const errorMsg = sessionIdFromHeader
-        ? `Invalid or expired session ID: ${sessionIdFromHeader}`
+        ? 'Session not found: it may have expired. Initialize a new session.'
         : 'Bad Request: Not an initialization request and no valid session ID provided.';
-      res.status(400).json({
+      res.status(sessionIdFromHeader ? 404 : 400).json({
         jsonrpc: '2.0',
         error: { code: -32000, message: errorMsg },
         id: req.body?.id !== undefined ? req.body.id : null
@@ -307,9 +317,14 @@ export const connectHttpTransport = (
       res.status(405).send('Method Not Allowed in stateless mode');
       return;
     }
-    const session = sessionFor(req, req.headers['mcp-session-id'] as string | undefined);
+    const sessionId = req.headers['mcp-session-id'] as string | undefined;
+    if (!sessionId) {
+      res.status(400).send('Missing session ID');
+      return;
+    }
+    const session = sessionFor(req, sessionId);
     if (!session) {
-      res.status(400).send('Invalid or missing session ID');
+      res.status(404).send('Session not found');
       return;
     }
     await session.transport.handleRequest(req, res);
@@ -322,6 +337,6 @@ export const connectHttpTransport = (
     app,
     security.bindAddress,
     port,
-    `Http Stream transport${stateless ? ' (stateless mode)' : ''}${options.oauth ? ' with OAuth' : ''}`
+    `Http Stream transport${stateless ? ' (stateless mode)' : ''}${jsonResponse ? ' (json response mode)' : ''}${options.oauth ? ' with OAuth' : ''}`
   );
 };

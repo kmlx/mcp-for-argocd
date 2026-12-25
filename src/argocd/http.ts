@@ -4,7 +4,40 @@ export interface HttpResponse<T> {
   body: T;
 }
 
+// Kubernetes object names (Application, AppProject and Pod names among them)
+// are DNS-1123 subdomains: lowercase letters, digits, '-' and '.', every
+// dot-separated label starting and ending with a letter or digit, and at most
+// 253 characters.
+const K8S_NAME = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/;
+const K8S_NAME_MAX_LENGTH = 253;
+
+// A caller-supplied name (an application, a project, a pod) as one URL path
+// segment. Only a valid Kubernetes object name is accepted, so the name can hold
+// no '/', '%', '\' or '.'/'..' segment. Encoding alone is not enough: absUrl's
+// prefix check sees '%2F', but a proxy in front of ArgoCD (nginx, for one) can
+// decode it and resolve '..' before routing, sending the request and its token
+// to another backend on the same host. The name is still encoded as a second
+// layer, which leaves a valid name unchanged.
+export const pathSegment = (value: string): string => {
+  if (value.length > K8S_NAME_MAX_LENGTH || !K8S_NAME.test(value)) {
+    throw new Error(
+      `Invalid name ${JSON.stringify(value)}: it is not a Kubernetes object name ` +
+        `(lowercase letters, digits, '-' and '.'), so it cannot be used in a URL path.`
+    );
+  }
+  return encodeURIComponent(value);
+};
+
 type SearchParams = Record<string, string | number | boolean | undefined | null> | null;
+
+export class ArgoCDHttpError extends Error {
+  constructor(
+    readonly status: number,
+    body?: string
+  ) {
+    super(body || `Argo CD returned HTTP ${status}`);
+  }
+}
 
 export type HttpClientOptions = {
   // Called once when ArgoCD answers 401, for a token to retry the request with.
@@ -34,7 +67,27 @@ export class HttpClient {
   }
 
   private async send(url: URL, init?: RequestInit): Promise<Response> {
-    const attempt = () => fetch(url, { ...init, headers: { ...init?.headers, ...this.headers } });
+    // No redirects: fetch keeps Authorization on a same-origin redirect, which
+    // could carry the token to another backend behind the same host. ArgoCD's API
+    // answers directly.
+    const attempt = async () => {
+      try {
+        return await fetch(url, {
+          ...init,
+          redirect: 'error',
+          headers: { ...init?.headers, ...this.headers }
+        });
+      } catch (error) {
+        const cause = (error as { cause?: { message?: unknown } } | undefined)?.cause;
+        if (typeof cause?.message === 'string' && cause.message.includes('redirect')) {
+          throw new Error(
+            'ArgoCD answered with a redirect, which is not followed. Check ARGOCD_BASE_URL ' +
+              '(scheme, host and path prefix).'
+          );
+        }
+        throw error;
+      }
+    };
     const response = await attempt();
     if (response.status !== 401 || !this.onUnauthorized) return response;
     let fresh: string | undefined;
@@ -52,11 +105,11 @@ export class HttpClient {
     return attempt();
   }
 
-  private async request<R>(
+  private async fetchResponse(
     url: string,
     params?: SearchParams,
     init?: RequestInit
-  ): Promise<HttpResponse<R>> {
+  ): Promise<Response> {
     const urlObject = this.absUrl(url);
     if (params) {
       Object.entries(params).forEach(([key, value]) => {
@@ -64,6 +117,19 @@ export class HttpClient {
       });
     }
     const response = await this.send(urlObject, init);
+    if (!response.ok) {
+      const body = await response.text().catch(() => undefined);
+      throw new ArgoCDHttpError(response.status, body);
+    }
+    return response;
+  }
+
+  private async request<R>(
+    url: string,
+    params?: SearchParams,
+    init?: RequestInit
+  ): Promise<HttpResponse<R>> {
+    const response = await this.fetchResponse(url, params, init);
     const body = await response.json();
     return {
       status: response.status,
@@ -78,13 +144,7 @@ export class HttpClient {
     cb?: (chunk: R) => void,
     init?: RequestInit
   ) {
-    const urlObject = this.absUrl(url);
-    if (params) {
-      Object.entries(params).forEach(([key, value]) => {
-        urlObject.searchParams.set(key, value?.toString() || '');
-      });
-    }
-    const response = await this.send(urlObject, init);
+    const response = await this.fetchResponse(url, params, init);
     const reader = response.body?.getReader();
     if (!reader) {
       throw new Error('response body is not readable');
@@ -109,11 +169,22 @@ export class HttpClient {
     }
   }
 
+  // Resolved under the base URL's path, so ArgoCD served under a prefix
+  // (https://host/argocd) gets /argocd/api/v1/..., not /api/v1/... on whatever
+  // else shares the host. Whatever the path, the result must stay under the base
+  // URL: the token is attached to every request.
   absUrl(url: string): URL {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      return new URL(url);
+    const base = new URL(this.baseUrl);
+    base.search = '';
+    base.hash = '';
+    if (!base.pathname.endsWith('/')) base.pathname += '/';
+    const resolved = /^https?:\/\//.test(url)
+      ? new URL(url)
+      : new URL(url.replace(/^\/+/, ''), base);
+    if (resolved.origin !== base.origin || !resolved.pathname.startsWith(base.pathname)) {
+      throw new Error('Refusing to send the ArgoCD token outside ARGOCD_BASE_URL.');
     }
-    return new URL(url, this.baseUrl);
+    return resolved;
   }
 
   async get<R>(url: string, params?: SearchParams): Promise<HttpResponse<R>> {
